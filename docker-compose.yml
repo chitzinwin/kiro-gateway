@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile
     container_name: kiro-gateway
     ports:
-      - "8000:8000"
+      - "8011:8000"
     environment:
       # Server configuration
       - SERVER_HOST=0.0.0.0
@@ -42,17 +42,15 @@ services:
     env_file:
       - .env
     
+    user: "0:0"  # Run as root to avoid permission issues
+    
     volumes:
-      # Mount credentials file (if using KIRO_CREDS_FILE)
-      # Uncomment and adjust path as needed:
-      # - ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro
-      
-      # Mount kiro-cli database (if using KIRO_CLI_DB_FILE)
-      # Uncomment and adjust path as needed:
-      # - ~/.local/share/kiro-cli:/home/kiro/.local/share/kiro-cli  # Linux/macOS
-      
       # Mount debug logs directory (optional, for debugging)
       - ./debug_logs:/app/debug_logs
+      
+      # Mount the full path to access kiro-cli database
+      - /home/winc:/home/winc
+
     
     restart: unless-stopped
     
@@ -77,4 +75,5 @@ services:
 
 networks:
   default:
-    name: kiro-gateway-network
+    external: true
+    name: nginxproxy

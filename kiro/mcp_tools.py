@@ -136,6 +136,12 @@ async def call_kiro_mcp_api(
         }
     }
     
+    # Add profileArn if available
+    from kiro.config import PROFILE_ARN
+    profile_arn = auth_manager.profile_arn or PROFILE_ARN or ""
+    if profile_arn:
+        mcp_request["profileArn"] = profile_arn
+    
     # Log MCP request
     try:
         mcp_request_json = json.dumps(mcp_request, ensure_ascii=False, indent=2).encode('utf-8')
@@ -161,7 +167,7 @@ async def call_kiro_mcp_api(
             response = await client.post(mcp_url, json=mcp_request, headers=headers)
             
             if response.status_code != 200:
-                logger.error(f"MCP API error: {response.status_code}")
+                logger.error(f"MCP API error: {response.status_code} - {response.text[:300]}")
                 return None, None
             
             mcp_response = response.json()

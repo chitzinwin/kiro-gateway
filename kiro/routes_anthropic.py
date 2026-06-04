@@ -54,6 +54,7 @@ from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
+from kiro.config import MEM0_ENABLED
 from kiro.mcp_tools import handle_native_web_search
 
 # Import debug_logger
@@ -278,6 +279,36 @@ async def messages(
             )
             request_data.tools.append(web_search_tool)
             logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
+    
+    # Auto-inject search_memory tool if mem0 enabled
+    if MEM0_ENABLED:
+        from kiro.mem0_integration import get_anthropic_tool_def, get_anthropic_add_tool_def, should_ingest, trigger_ingestion, SEARCH_MEMORY_TOOL_NAME
+        if request_data.tools is None:
+            request_data.tools = []
+        has_mem = any(
+            getattr(tool, "name", "") == SEARCH_MEMORY_TOOL_NAME
+            for tool in request_data.tools
+        )
+        if not has_mem:
+            from kiro.models_anthropic import AnthropicTool
+            tool_def = get_anthropic_tool_def()
+            mem_tool = AnthropicTool(
+                name=tool_def["name"],
+                description=tool_def["description"],
+                input_schema=tool_def["input_schema"],
+            )
+            request_data.tools.append(mem_tool)
+            add_def = get_anthropic_add_tool_def()
+            add_tool = AnthropicTool(
+                name=add_def["name"],
+                description=add_def["description"],
+                input_schema=add_def["input_schema"],
+            )
+            request_data.tools.append(add_tool)
+            logger.debug("Auto-injected search_memory + add_memories tools for mem0 integration")
+        # Trigger async ingestion if threshold met
+        if request_data.messages and should_ingest([m.model_dump() for m in request_data.messages]):
+            trigger_ingestion([m.model_dump() for m in request_data.messages])
     
     # ==============================================================================
     # WebSearch Support - Path A: Native Anthropic (Early Return)

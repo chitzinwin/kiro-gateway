@@ -503,6 +503,32 @@ AUTO_TRIM_PAYLOAD: bool = os.getenv("AUTO_TRIM_PAYLOAD", "false").lower() in ("t
 WEB_SEARCH_ENABLED: bool = os.getenv("WEB_SEARCH_ENABLED", "true").lower() in ("true", "1", "yes")
 
 # ==================================================================================================
+# mem0 Memory Integration
+# ==================================================================================================
+
+# Enable mem0 long-term memory integration (default: false)
+# When enabled, search_memory tool is injected and conversations are periodically ingested
+MEM0_ENABLED: bool = os.getenv("MEM0_ENABLED", "false").lower() in ("true", "1", "yes")
+
+# mem0 self-hosted API URL (required when MEM0_ENABLED=true)
+MEM0_API_URL: str = os.getenv("MEM0_API_URL", "")
+
+# mem0 API key (X-API-Key header)
+MEM0_API_KEY: str = os.getenv("MEM0_API_KEY", "")
+
+# Auto-disable if URL not provided
+if MEM0_ENABLED and not MEM0_API_URL:
+    import logging as _logging
+    _logging.warning("MEM0_API_URL not provided, disabling mem0 integration")
+    MEM0_ENABLED = False
+
+# User ID for memory scoping (single-user for now)
+MEM0_USER_ID: str = os.getenv("MEM0_USER_ID", "default")
+
+# Ingest conversation to mem0 every N messages (0 to disable ingestion)
+MEM0_INGEST_EVERY_N: int = int(os.getenv("MEM0_INGEST_EVERY_N", "10"))
+
+# ==================================================================================================
 # Account System Settings
 # ==================================================================================================
 

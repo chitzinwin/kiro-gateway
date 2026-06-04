@@ -467,6 +467,88 @@ async def stream_kiro_to_anthropic(
                         # Skip normal tool_use processing
                         continue
                 
+                # INTERCEPT search_memory tool calls (mem0 integration)
+                if tool_name == "search_memory":
+                    from kiro.mem0_integration import fulfill_memory_search
+                    
+                    logger.info("Intercepted search_memory tool call (mem0 integration)")
+                    
+                    if isinstance(tool_input, str):
+                        try:
+                            tool_input = json.loads(tool_input)
+                        except json.JSONDecodeError:
+                            tool_input = {}
+                    
+                    query = tool_input.get("query", "")
+                    if query:
+                        logger.debug(f"Memory search query: {query}")
+                        memory_results = await fulfill_memory_search(query)
+                        
+                        # Emit as text content block
+                        yield format_sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": current_block_index,
+                            "content_block": {"type": "text", "text": ""}
+                        })
+                        
+                        prefix = f"[Memory context: {memory_results}]\n\n"
+                        chunk_size = 100
+                        for i in range(0, len(prefix), chunk_size):
+                            chunk = prefix[i:i + chunk_size]
+                            yield format_sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": current_block_index,
+                                "delta": {"type": "text_delta", "text": chunk}
+                            })
+                        
+                        yield format_sse_event("content_block_stop", {
+                            "type": "content_block_stop",
+                            "index": current_block_index
+                        })
+                        current_block_index += 1
+                    
+                    continue
+                
+                # INTERCEPT add_memories tool calls (mem0 integration)
+                if tool_name == "add_memories":
+                    from kiro.mem0_integration import fulfill_memory_add
+                    
+                    logger.info("Intercepted add_memories tool call (mem0 integration)")
+                    
+                    if isinstance(tool_input, str):
+                        try:
+                            tool_input = json.loads(tool_input)
+                        except json.JSONDecodeError:
+                            tool_input = {}
+                    
+                    text = tool_input.get("text", "")
+                    if text:
+                        await fulfill_memory_add(text)
+                        
+                        yield format_sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": current_block_index,
+                            "content_block": {"type": "text", "text": ""}
+                        })
+                        
+                        prefix = f"[Memory stored: {text}]\n\n"
+                        chunk_size = 100
+                        for i in range(0, len(prefix), chunk_size):
+                            chunk = prefix[i:i + chunk_size]
+                            yield format_sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": current_block_index,
+                                "delta": {"type": "text_delta", "text": chunk}
+                            })
+                        
+                        yield format_sse_event("content_block_stop", {
+                            "type": "content_block_stop",
+                            "index": current_block_index
+                        })
+                        current_block_index += 1
+                    
+                    continue
+                
                 # Check if this tool was truncated
                 if tool.get('_truncation_detected'):
                     truncated_tools.append({

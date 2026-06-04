@@ -52,6 +52,7 @@ from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response
 from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
+from kiro.config import MEM0_ENABLED
 from kiro.mcp_tools import handle_native_web_search
 
 # Import debug_logger
@@ -270,6 +271,49 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             )
             request_data.tools.append(web_search_tool)
             logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
+    
+    # Auto-inject search_memory tool if mem0 enabled
+    if MEM0_ENABLED:
+        from kiro.mem0_integration import get_openai_tool_def, get_openai_add_tool_def, should_ingest, trigger_ingestion, SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME, _is_mem0_extraction_request
+        
+        # Skip tool injection for mem0's own extraction calls (cycle prevention)
+        _raw_msgs = [m.model_dump() for m in request_data.messages] if request_data.messages else []
+        _is_mem0_call = _is_mem0_extraction_request(_raw_msgs)
+        
+        if not _is_mem0_call:
+            if request_data.tools is None:
+                request_data.tools = []
+            has_mem = any(
+                getattr(tool, "type", None) == "function" and
+                getattr(getattr(tool, "function", None), "name", None) == SEARCH_MEMORY_TOOL_NAME
+                for tool in request_data.tools
+            )
+            if not has_mem:
+                from kiro.models_openai import Tool, ToolFunction
+                tool_def = get_openai_tool_def()
+                mem_tool = Tool(
+                    type="function",
+                    function=ToolFunction(
+                        name=tool_def["function"]["name"],
+                        description=tool_def["function"]["description"],
+                        parameters=tool_def["function"]["parameters"],
+                    )
+                )
+                request_data.tools.append(mem_tool)
+                add_def = get_openai_add_tool_def()
+                add_tool = Tool(
+                    type="function",
+                    function=ToolFunction(
+                        name=add_def["function"]["name"],
+                        description=add_def["function"]["description"],
+                        parameters=add_def["function"]["parameters"],
+                    )
+                )
+                request_data.tools.append(add_tool)
+                logger.debug("Auto-injected search_memory + add_memories tools for mem0 integration")
+        # Trigger async ingestion if threshold met (also skips mem0 extraction calls)
+        if _raw_msgs and should_ingest(_raw_msgs):
+            trigger_ingestion(_raw_msgs)
     
     # ==============================================================================
     # Account System: Account System Failover or Legacy Mode

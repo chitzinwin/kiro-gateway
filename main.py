@@ -49,7 +49,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
@@ -538,8 +538,80 @@ app = FastAPI(
     title=APP_TITLE,
     description=APP_DESCRIPTION,
     version=APP_VERSION,
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/docs",       # Enable Swagger UI (restricted by middleware)
+    redoc_url="/redoc",     # Enable ReDoc (restricted by middleware)
 )
+
+
+# --- Docs Access Middleware ---
+# Restrict access to /docs and /redoc to trusted IPs only
+# Trusted IPs: localhost (127.0.0.1, ::1), private network ranges
+
+TRUSTED_IPS = frozenset([
+    "127.0.0.1",       # IPv4 loopback
+    "::1",             # IPv6 loopback
+    "10.0.0.0/8",      # Class A private network
+    "172.16.0.0/12",   # Class B private network
+    "192.168.0.0/16",  # Class C private network
+])
+
+
+def _is_trusted_ip(client_ip: str) -> bool:
+    """Check if client IP is in a trusted range."""
+    import ipaddress
+    
+    # Handle forwarded IPs (X-Forwarded-For header)
+    # Take the first IP in the chain (original client)
+    if "," in client_ip:
+        client_ip = client_ip.split(",")[0].strip()
+    
+    # Check exact match first
+    if client_ip in TRUSTED_IPS:
+        return True
+    
+    # Check IP network ranges
+    try:
+        ip = ipaddress.ip_address(client_ip)
+        for network_str in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]:
+            network = ipaddress.ip_network(network_str, strict=False)
+            if ip in network:
+                return True
+    except ValueError:
+        # Invalid IP format, deny access
+        pass
+    
+    return False
+
+
+@app.middleware("http")
+async def restrict_docs_access(request: Request, call_next):
+    """
+    Restrict access to /docs and /redoc to trusted IPs only.
+    
+    External clients will receive a 403 Forbidden response for these endpoints.
+    """
+    path = request.url.path
+    
+    # Only check docs-related endpoints
+    if path in ("/docs", "/redoc", "/docs/oauth2-redirect"):
+        # Get client IP (handle proxies)
+        client_ip = request.client.host if request.client else "unknown"
+        
+        # Check X-Forwarded-For header
+        forwarded_for = request.headers.get("X-Forwarded-For")
+        if forwarded_for:
+            client_ip = forwarded_for.split(",")[0].strip()
+        
+        if not _is_trusted_ip(client_ip):
+            logger.warning(f"Blocked external access to {path} from {client_ip}")
+            return Response(
+                content="Access to API documentation is restricted to internal networks.",
+                status_code=403,
+                media_type="text/plain"
+            )
+    
+    return await call_next(request)
 
 
 # --- CORS Middleware ---
