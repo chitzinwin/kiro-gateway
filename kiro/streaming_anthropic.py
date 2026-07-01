@@ -201,6 +201,9 @@ async def stream_kiro_to_anthropic(
     # Track truncated tool calls for recovery
     truncated_tools: List[Dict[str, Any]] = []
     
+    # Cache for web_search results (tool_id -> search results)
+    search_results_cache: Dict[str, Dict[str, Any]] = {}
+    
     try:
         # Send message_start event
         yield format_sse_event("message_start", {
@@ -379,175 +382,22 @@ async def stream_kiro_to_anthropic(
                         logger.error("MCP API call failed for web_search")
                         # Continue with normal tool_use processing (will show error to user)
                     else:
-                        # Emit server_tool_use + web_search_tool_result + text summary
-                        # (full SSE sequence as in mcp_tools.py)
+                        logger.debug(f"WebSearch completed, got {results.get('totalResults', 0)} results")
                         
-                        # Event: content_block_start (server_tool_use)
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {
-                                "id": mcp_tool_use_id,
-                                "type": "server_tool_use",
-                                "name": "web_search",
-                                "input": {}
-                            }
-                        })
+                        # Store search results for injection when tool_result is expected
+                        search_results_cache[tool_id] = {
+                            "query": query,
+                            "results": results,
+                            "mcp_tool_use_id": mcp_tool_use_id
+                        }
                         
-                        # Event: content_block_delta (input_json_delta)
-                        yield format_sse_event("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": current_block_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": json.dumps({"query": query})
-                            }
-                        })
+                        logger.debug(f"Stored web_search results for tool_id: {tool_id}")
                         
-                        # Event: content_block_stop (server_tool_use)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Event: content_block_start (web_search_tool_result)
-                        search_content = []
-                        for r in results.get("results", []):
-                            search_content.append({
-                                "type": "web_search_result",
-                                "title": r.get("title", ""),
-                                "url": r.get("url", ""),
-                                "encrypted_content": r.get("snippet", ""),
-                                "page_age": None
-                            })
-                        
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {
-                                "type": "web_search_tool_result",
-                                "tool_use_id": mcp_tool_use_id,
-                                "content": search_content
-                            }
-                        })
-                        
-                        # Event: content_block_stop (web_search_tool_result)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Event: content_block_start (text)
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {"type": "text", "text": ""}
-                        })
-                        
-                        # Events: content_block_delta (text_delta) - stream summary
-                        summary = generate_search_summary(query, results)
-                        chunk_size = 100
-                        for i in range(0, len(summary), chunk_size):
-                            chunk = summary[i:i + chunk_size]
-                            yield format_sse_event("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": current_block_index,
-                                "delta": {"type": "text_delta", "text": chunk}
-                            })
-                        
-                        # Event: content_block_stop (text)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Skip normal tool_use processing
-                        continue
+                        # Continue with normal tool_use processing - let the model see the tool call
+                        # The search results will be injected later as tool_result
                 
-                # INTERCEPT search_memory tool calls (mem0 integration)
-                if tool_name == "search_memory":
-                    from kiro.mem0_integration import fulfill_memory_search
-                    
-                    logger.info("Intercepted search_memory tool call (mem0 integration)")
-                    
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    query = tool_input.get("query", "")
-                    if query:
-                        logger.debug(f"Memory search query: {query}")
-                        memory_results = await fulfill_memory_search(query)
-                        
-                        # Emit as text content block
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {"type": "text", "text": ""}
-                        })
-                        
-                        prefix = f"[Memory context: {memory_results}]\n\n"
-                        chunk_size = 100
-                        for i in range(0, len(prefix), chunk_size):
-                            chunk = prefix[i:i + chunk_size]
-                            yield format_sse_event("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": current_block_index,
-                                "delta": {"type": "text_delta", "text": chunk}
-                            })
-                        
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                    
-                    continue
-                
-                # INTERCEPT add_memories tool calls (mem0 integration)
-                if tool_name == "add_memories":
-                    from kiro.mem0_integration import fulfill_memory_add
-                    
-                    logger.info("Intercepted add_memories tool call (mem0 integration)")
-                    
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    text = tool_input.get("text", "")
-                    if text:
-                        await fulfill_memory_add(text)
-                        
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {"type": "text", "text": ""}
-                        })
-                        
-                        prefix = f"[Memory stored: {text}]\n\n"
-                        chunk_size = 100
-                        for i in range(0, len(prefix), chunk_size):
-                            chunk = prefix[i:i + chunk_size]
-                            yield format_sse_event("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": current_block_index,
-                                "delta": {"type": "text_delta", "text": chunk}
-                            })
-                        
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                    
-                    continue
+                # Memory tool calls (search_memory, add_memories) are handled at the route level
+                # with a full tool loop. They pass through the stream as normal tool_use events.
                 
                 # Check if this tool was truncated
                 if tool.get('_truncation_detected'):
@@ -672,6 +522,42 @@ async def stream_kiro_to_anthropic(
                     "input": tool_input
                 })
                 current_block_index += 1
+                
+                # Inject cached web_search results as tool_result immediately after tool_use
+                if tool_id in search_results_cache:
+                    search_data = search_results_cache[tool_id]
+                    query = search_data["query"]
+                    results = search_data["results"]
+                    mcp_tool_use_id = search_data["mcp_tool_use_id"]
+                    
+                    logger.debug(f"Injecting cached web_search results for tool_id: {tool_id}")
+                    
+                    # Import generate_search_summary here to avoid circular imports
+                    from kiro.mcp_tools import generate_search_summary
+                    
+                    # Emit tool_result block with search results
+                    yield format_sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": current_block_index,
+                        "content_block": {
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": [{
+                                "type": "text", 
+                                "text": generate_search_summary(query, results)
+                            }]
+                        }
+                    })
+                    
+                    yield format_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": current_block_index
+                    })
+                    
+                    current_block_index += 1
+                    
+                    # Clean up cache
+                    del search_results_cache[tool_id]
         
         # Close thinking block if still open
         if thinking_block_started and thinking_block_index is not None:

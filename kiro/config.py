@@ -525,9 +525,6 @@ if MEM0_ENABLED and not MEM0_API_URL:
 # User ID for memory scoping (single-user for now)
 MEM0_USER_ID: str = os.getenv("MEM0_USER_ID", "default")
 
-# Ingest conversation to mem0 every N messages (0 to disable ingestion)
-MEM0_INGEST_EVERY_N: int = int(os.getenv("MEM0_INGEST_EVERY_N", "10"))
-
 # ==================================================================================================
 # Account System Settings
 # ==================================================================================================

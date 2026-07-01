@@ -50,6 +50,10 @@ services:
       
       # Mount the full path to access kiro-cli database
       - /home/winc:/home/winc
+      
+      # Development: Mount source code for live editing (no rebuild needed)
+      - ./kiro:/app/kiro
+      - ./main.py:/app/main.py
 
     
     restart: unless-stopped

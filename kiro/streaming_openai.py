@@ -225,10 +225,12 @@ async def stream_kiro_to_openai_internal(
                             logger.error("MCP API call failed for web_search")
                             # Continue with normal tool_use processing (will show error to user)
                         else:
-                            # Emit summary as content chunks (OpenAI format)
+                            logger.debug(f"WebSearch completed, got {results.get('totalResults', 0)} results")
+                            
+                            # Generate search summary and inject as content
                             summary = generate_search_summary(query, results)
                             
-                            # Send content chunks
+                            # Send content chunks (inject search results as assistant content)
                             chunk_size = 100
                             for i in range(0, len(summary), chunk_size):
                                 content_chunk = summary[i:i + chunk_size]
@@ -256,92 +258,12 @@ async def stream_kiro_to_openai_internal(
                             # Accumulate for token counting
                             full_content += summary
                             
-                            # Skip normal tool_use processing
-                            continue
+                            # Continue with normal tool_use processing - let model see the tool call
+                            # This allows the model to continue after seeing the search results
                 
                 # INTERCEPT search_memory tool calls (mem0 integration)
-                if tool_name == "search_memory":
-                    from kiro.mem0_integration import fulfill_memory_search, is_memory_tool_call
-                    
-                    logger.info("Intercepted search_memory tool call (mem0 integration)")
-                    
-                    tool_input = tool.get("function", {}).get("arguments", {}) or tool.get("input", {})
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    query = tool_input.get("query", "")
-                    if query:
-                        logger.debug(f"Memory search query: {query}")
-                        memory_results = await fulfill_memory_search(query)
-                        
-                        # Emit memory results as content chunks
-                        prefix = f"[Memory context: {memory_results}]\n\n"
-                        chunk_size = 100
-                        for i in range(0, len(prefix), chunk_size):
-                            content_chunk = prefix[i:i + chunk_size]
-                            delta = {"content": content_chunk}
-                            if first_chunk:
-                                delta["role"] = "assistant"
-                                first_chunk = False
-                            openai_chunk = {
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_time,
-                                "model": model,
-                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}]
-                            }
-                            chunk_text = f"data: {json.dumps(openai_chunk, ensure_ascii=False)}\n\n"
-                            if debug_logger:
-                                debug_logger.log_modified_chunk(chunk_text.encode('utf-8'))
-                            yield chunk_text
-                        
-                        full_content += prefix
-                    
-                    continue
-                
-                # INTERCEPT add_memories tool calls (mem0 integration)
-                if tool_name == "add_memories":
-                    from kiro.mem0_integration import fulfill_memory_add
-                    
-                    logger.info("Intercepted add_memories tool call (mem0 integration)")
-                    
-                    tool_input = tool.get("function", {}).get("arguments", {}) or tool.get("input", {})
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    text = tool_input.get("text", "")
-                    if text:
-                        result = await fulfill_memory_add(text)
-                        
-                        prefix = f"[Memory stored: {text}]\n\n"
-                        chunk_size = 100
-                        for i in range(0, len(prefix), chunk_size):
-                            content_chunk = prefix[i:i + chunk_size]
-                            delta = {"content": content_chunk}
-                            if first_chunk:
-                                delta["role"] = "assistant"
-                                first_chunk = False
-                            openai_chunk = {
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_time,
-                                "model": model,
-                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}]
-                            }
-                            chunk_text = f"data: {json.dumps(openai_chunk, ensure_ascii=False)}\n\n"
-                            if debug_logger:
-                                debug_logger.log_modified_chunk(chunk_text.encode('utf-8'))
-                            yield chunk_text
-                        
-                        full_content += prefix
-                    
-                    continue
+                # NOTE: Memory tool calls are handled at the route level with a full loop.
+                # They pass through the stream as normal tool_use events.
                 
                 # Collect tool calls from stream (normal tools, not web_search/search_memory)
                 tool_calls_from_stream.append(event.tool_use)

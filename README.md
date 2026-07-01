@@ -58,6 +58,7 @@ Made with ❤️ by [@Jwadow](https://github.com/jwadow)
 | 🧠 **Extended Thinking** | Reasoning is exclusive to our project |
 | 👁️ **Vision Support** | Send images to model |
 | 🔍 **Web Search** | Search the web for current information |
+| 🧠 **Long-term Memory (mem0)** | Persistent memory across sessions via self-hosted mem0 |
 | 🛠️ **Tool Calling** | Supports function calling |
 | 💬 **Full message history** | Passes complete conversation context |
 | 📡 **Streaming** | Full SSE streaming support |
@@ -503,6 +504,38 @@ Most VPN clients provide a local proxy server you can use:
 - **Corporate VPN** — Check your IT department for proxy settings
 
 Leave `VPN_PROXY_URL` empty (default) if you don't need proxy support.
+
+---
+
+## 🧠 Long-term Memory (mem0 Integration)
+
+The gateway can transparently inject long-term memory into any client's conversations using a self-hosted [mem0](https://github.com/mem0ai/mem0) server. No client-side configuration required.
+
+### How It Works
+
+- **`search_memory` tool** is auto-injected into upstream requests — the model decides when to recall past context
+- **`add_memories` tool** is auto-injected — the model stores information when the user asks it to remember something
+- **Async ingestion** — every N messages, the conversation is sent to mem0 for fact extraction in the background
+- **Cycle prevention** — mem0's own LLM extraction calls through the gateway are detected and excluded from tool injection/ingestion
+
+### Configuration
+
+```bash
+# .env
+MEM0_ENABLED=true
+MEM0_API_URL=http://mem0:8000          # Self-hosted mem0 server URL
+MEM0_API_KEY=m0sk_...                   # mem0 API key (X-API-Key header)
+MEM0_USER_ID=winc                       # User identity for memory scoping
+MEM0_INGEST_EVERY_N=3                   # Ingest every N messages (0 to disable)
+```
+
+### Features
+
+- Works with all models and both OpenAI/Anthropic API surfaces
+- Zero latency on normal requests (tools only activate when model uses them)
+- Graceful degradation — if mem0 is unreachable, requests proceed normally
+- IDE context stripping — VS Code/Cursor context wrappers are extracted to just the user request
+- Text-based tool call filtering — proprietary model markers (DeepSeek, MiniMax) excluded from ingestion
 
 ---
 
