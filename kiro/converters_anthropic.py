@@ -374,9 +374,10 @@ def extract_thinking_config_from_anthropic(request: AnthropicMessagesRequest) ->
     """
     Extract thinking configuration from Anthropic request.
     
-    Handles thinking parameter:
-    - {"type": "enabled", "budget_tokens": N} → enabled with budget
-    - {"type": "disabled"} → disabled
+    Handles both native output_config.effort and legacy thinking parameter:
+    - output_config: {"effort": "low/medium/high/max"} → enabled with mapped budget
+    - thinking: {"type": "enabled", "budget_tokens": N} → enabled with budget (legacy)  
+    - thinking: {"type": "disabled"} → disabled (legacy)
     - None → enabled with default budget
     
     Args:
@@ -386,21 +387,29 @@ def extract_thinking_config_from_anthropic(request: AnthropicMessagesRequest) ->
         ThinkingConfig for core layer
     
     Examples:
-        >>> # No thinking specified → use defaults
-        >>> request = AnthropicMessagesRequest(model="claude-sonnet-4.5", messages=[...], max_tokens=4096)
-        >>> extract_thinking_config_from_anthropic(request)
-        ThinkingConfig(enabled=True, budget_tokens=None)
-        
-        >>> # Explicitly disabled
-        >>> request.thinking = {"type": "disabled"}
-        >>> extract_thinking_config_from_anthropic(request)
-        ThinkingConfig(enabled=False, budget_tokens=None)
-        
-        >>> # Enabled with custom budget
-        >>> request.thinking = {"type": "enabled", "budget_tokens": 8000}
+        >>> # Native Anthropic format
+        >>> request.output_config = {"effort": "high"}
         >>> extract_thinking_config_from_anthropic(request)
         ThinkingConfig(enabled=True, budget_tokens=8000)
+        
+        >>> # Legacy format (still supported)
+        >>> request.thinking = {"type": "enabled", "budget_tokens": 6000}  
+        >>> extract_thinking_config_from_anthropic(request)
+        ThinkingConfig(enabled=True, budget_tokens=6000)
     """
+    from kiro.converters_openai import reasoning_effort_to_budget
+    
+    # Check for native Anthropic output_config.effort first
+    if request.output_config and isinstance(request.output_config, dict):
+        effort = request.output_config.get("effort")
+        if effort in ["low", "medium", "high", "max"]:
+            # Map effort to token budget using same logic as OpenAI reasoning_effort
+            max_tokens = request.max_tokens
+            budget = reasoning_effort_to_budget(max_tokens, effort)
+            logger.debug(f"Extracted thinking config from output_config: effort='{effort}', budget={budget}")
+            return ThinkingConfig(enabled=True, budget_tokens=budget)
+    
+    # Fall back to legacy thinking parameter for backward compatibility
     if not request.thinking:
         # No thinking specified → use defaults
         return ThinkingConfig(enabled=True, budget_tokens=None)
@@ -419,11 +428,40 @@ def extract_thinking_config_from_anthropic(request: AnthropicMessagesRequest) ->
         # Extract budget_tokens
         budget = request.thinking.get("budget_tokens")
         if budget:
-            logger.debug(f"Extracted thinking config from Anthropic: type='enabled', budget={budget}")
+            logger.debug(f"Extracted thinking config from thinking: type='enabled', budget={budget}")
         return ThinkingConfig(enabled=True, budget_tokens=budget)
     
     # Unknown type → use defaults
     return ThinkingConfig(enabled=True, budget_tokens=None)
+
+
+def should_add_effort_beta_header(model: str, has_output_config: bool) -> bool:
+    """
+    Determine if the effort-2025-11-24 beta header is needed.
+    
+    Beta header is required for:
+    - Claude Opus 4.5 models when using output_config.effort
+    - Claude 4.6+ models don't need beta header (stable API)
+    
+    Args:
+        model: Model name (e.g. "claude-opus-4-5-20251101", "claude-sonnet-4-6")
+        has_output_config: Whether the request includes output_config parameter
+        
+    Returns:
+        True if beta header should be added, False otherwise
+    """
+    if not has_output_config:
+        return False
+        
+    # Normalize model name
+    normalized_model = model.lower().replace("-", ".")
+    
+    # Check for Claude Opus 4.5 (needs beta header)
+    if "claude.opus.4.5" in normalized_model:
+        return True
+        
+    # Claude 4.6+ models don't need beta header (stable API)
+    return False
 
 
 def anthropic_to_kiro(

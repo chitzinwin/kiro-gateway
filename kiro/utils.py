@@ -27,7 +27,7 @@ and other common utilities.
 import hashlib
 import json
 import uuid
-from typing import TYPE_CHECKING, List, Dict, Any
+from typing import TYPE_CHECKING, List, Dict, Any, Optional
 
 from loguru import logger
 
@@ -58,7 +58,7 @@ def get_machine_fingerprint() -> str:
         return hashlib.sha256(b"default-kiro-gateway").hexdigest()
 
 
-def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
+def get_kiro_headers(auth_manager: "KiroAuthManager", token: str, extra_headers: Optional[dict] = None) -> dict:
     """
     Builds headers for Kiro API requests.
     
@@ -76,7 +76,7 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
     """
     fingerprint = auth_manager.fingerprint
     
-    return {
+    headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/x-amz-json-1.0",
         "x-amz-target": "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
@@ -87,6 +87,12 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
         "amz-sdk-invocation-id": str(uuid.uuid4()),
         "amz-sdk-request": "attempt=1; max=3",
     }
+    
+    # Merge extra headers if provided
+    if extra_headers:
+        headers.update(extra_headers)
+    
+    return headers
 
 
 def generate_completion_id() -> str:
