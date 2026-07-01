@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-from kiro.config import MEM0_API_KEY, MEM0_API_URL, MEM0_ENABLED, MEM0_INGEST_EVERY_N, MEM0_USER_ID
+from kiro.config import MEM0_API_KEY, MEM0_API_URL, MEM0_ENABLED, MEM0_USER_ID
 from kiro.mem0_client import Mem0Client
 
 _client: Optional[Mem0Client] = None
@@ -190,32 +190,9 @@ async def fulfill_memory_add(text: str) -> str:
     return json.dumps({"status": "stored", "text": text})
 
 
-# --- Async Ingestion ---
-
-def should_ingest(messages: List[Dict[str, Any]]) -> bool:
-    """
-    Check if we should ingest based on message count threshold.
-    Also skips if messages appear to be from mem0's own LLM extraction call (cycle prevention).
-
-    Args:
-        messages: The full message array from the client request
-
-    Returns:
-        True if len(messages) is a multiple of MEM0_INGEST_EVERY_N
-    """
-    if not MEM0_ENABLED or MEM0_INGEST_EVERY_N <= 0:
-        return False
-    if len(messages) <= 0:
-        return False
-    # Cycle prevention: skip if this looks like mem0's extraction call
-    if _is_mem0_extraction_request(messages):
-        return False
-    return len(messages) % MEM0_INGEST_EVERY_N == 0
-
+# --- Queue-Based Ingestion ---
 
 # Keywords that identify mem0's fact extraction system prompt
-# These are from mem0's hardcoded extraction prompt in mem0/configs/prompts.py
-# Not available via API - update if mem0 changes their prompt
 _MEM0_EXTRACTION_MARKERS = os.getenv(
     "MEM0_EXTRACTION_MARKERS",
     "Personal Information Organizer,extract relevant pieces of information,manageable facts"
@@ -224,8 +201,8 @@ _MEM0_EXTRACTION_MARKERS = os.getenv(
 
 def _is_mem0_extraction_request(messages: List[Dict[str, Any]]) -> bool:
     """Detect if messages originate from mem0's LLM extraction call.
-    
-    Checks ALL system messages (not just index 0) since client ordering varies.
+
+    Checks ALL system messages since client ordering varies.
     """
     for msg in messages:
         if msg.get("role") != "system":
@@ -236,54 +213,123 @@ def _is_mem0_extraction_request(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def trigger_ingestion(messages: List[Dict[str, Any]]) -> None:
+def queue_turn(messages: List[Dict[str, Any]], user_agent: str = "kiro-gateway") -> None:
     """
-    Fire-and-forget async ingestion of recent messages to mem0.
+    Extract the latest user+assistant pair and POST to mem0 /queue.
+    Fire-and-forget — no impact on response latency.
 
     Args:
-        messages: Full message array; last N will be ingested
+        messages: Full message array from the client request (contains history)
+        user_agent: Client identifier from User-Agent header (fallback: "kiro-gateway")
     """
+    logger.debug(f"queue_turn called with {len(messages)} messages, MEM0_ENABLED={MEM0_ENABLED}")
+    
+    if not MEM0_ENABLED:
+        logger.debug("MEM0_ENABLED is False, skipping queue")
+        return
+
     client = _get_client()
     if not client:
+        logger.debug("mem0 client is None, skipping queue")
         return
 
-    # Take the last N messages for ingestion
-    recent = messages[-MEM0_INGEST_EVERY_N:]
-    # Filter to user/assistant with string content only (mem0 expects {role, content} only)
-    ingest_msgs = []
-    for m in recent:
-        if m.get("role") not in ("user", "assistant"):
-            continue
-        content = m.get("content", "")
+    # Skip if this is mem0's own extraction call
+    if _is_mem0_extraction_request(messages):
+        logger.debug("This is a mem0 extraction request, skipping queue")
+        return
+
+    # Extract meaningful content from recent conversation history
+    meaningful_content = _extract_latest_pair(messages)
+    if not meaningful_content:
+        logger.debug("No meaningful content found for mem0, skipping queue")
+        return
+
+    logger.debug(f"Creating queue task with {len(meaningful_content)} message(s)")
+    asyncio.create_task(_queue(client, meaningful_content, user_agent))
+
+
+def _extract_latest_pair(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Extract meaningful content for mem0 from recent conversation history."""
+    logger.debug(f"_extract_latest_pair processing {len(messages)} messages")
+    
+    # Instead of requiring perfect user→assistant pairs, extract meaningful content
+    # from recent conversation turns for mem0 to learn from
+    
+    recent_user = None
+    recent_assistant = None
+    recent_reasoning = None  # Capture reasoning/thinking content
+    
+    # Look through recent messages (last 10) to find meaningful content
+    recent_messages = messages[-10:] if len(messages) > 10 else messages
+    
+    for msg in reversed(recent_messages):
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+        
+        # Extract reasoning content from assistant messages
+        reasoning_content = msg.get("reasoning_content", "")
+        if reasoning_content and role == "assistant" and not recent_reasoning:
+            recent_reasoning = reasoning_content
+            logger.debug(f"Found reasoning content: {reasoning_content[:100]}...")
+        
+        # Extract text content from various formats
         if isinstance(content, list):
-            # Multimodal: extract text parts only
-            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-        if not isinstance(content, str) or not content.strip():
+            # Anthropic format: extract text from content blocks
+            text_parts = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
+                    # Also check for thinking/reasoning blocks in Anthropic format
+                    elif block.get("type") == "thinking" and not recent_reasoning:
+                        recent_reasoning = block.get("content", "")
+                        logger.debug(f"Found Anthropic thinking content: {recent_reasoning[:100]}...")
+                elif isinstance(block, str):
+                    text_parts.append(block)
+            content = " ".join(text_parts).strip()
+        elif not isinstance(content, str):
+            content = str(content) if content else ""
+        
+        # Skip empty content, tool calls, and system messages
+        if not content or not content.strip():
             continue
-        # Extract actual user request from VS Code context wrapper
-        content = _extract_user_content(content)
-        if not content:
+        if content.lstrip().startswith(("<\uff5c", "<invoke", "<tool_call", "[TOOL_CALLS]", "<|python_tag|>")):
             continue
-        # Skip assistant messages that are tool calls in text format (open-source models)
-        if m.get("role") == "assistant" and content.lstrip().startswith(
-            ("<\uff5c", "<invoke", "<tool_call", "[TOOL_CALLS]", "<|python_tag|>")
-        ):
+        if role in ("system", "tool"):
             continue
-        ingest_msgs.append({"role": m["role"], "content": content})
+            
+        # Collect meaningful user and assistant content
+        if role == "user" and not recent_user:
+            recent_user = _extract_user_content(content)
+            logger.debug(f"Found recent user content: {recent_user[:100]}...")
+        elif role == "assistant" and not recent_assistant:
+            recent_assistant = content
+            logger.debug(f"Found recent assistant content: {content[:100]}...")
+            
+        # Stop once we have both (ideal) or if we've found something meaningful
+        if recent_user and recent_assistant:
+            break
+    
+    # Build result - only if we have both user and assistant (complete interaction)
+    result = []
+    if recent_user and recent_assistant:
+        result.append({"role": "user", "content": recent_user})
+        # Include reasoning content with the assistant message for richer context
+        assistant_content = recent_assistant
+        if recent_reasoning:
+            assistant_content = f"[Reasoning: {recent_reasoning}]\n\n{recent_assistant}"
+            logger.debug("Combined assistant response with reasoning content")
+        result.append({"role": "assistant", "content": assistant_content})
+        logger.debug(f"Successfully extracted complete interaction for mem0 (reasoning: {bool(recent_reasoning)})")
+    else:
+        logger.debug(f"Incomplete interaction - user: {bool(recent_user)}, assistant: {bool(recent_assistant)} - skipping mem0 queue")
+    
+    return result
 
-    if not ingest_msgs:
-        return
 
-    asyncio.create_task(_ingest(client, ingest_msgs))
-
-
-async def _ingest(client: Mem0Client, messages: List[Dict[str, Any]]) -> None:
-    """Background task to ingest messages to mem0."""
+async def _queue(client: Mem0Client, messages: List[Dict[str, Any]], user_agent: str) -> None:
+    """Background task to post messages to mem0 queue."""
     try:
-        await client.add(
-            messages=messages,
-            user_id=MEM0_USER_ID,
-            metadata={"source_app": "kiro-gateway"},
-        )
+        await client.queue(messages=messages, user_id=MEM0_USER_ID, agent_id=user_agent, metadata={"source_app": "kiro-gateway"})
     except Exception as e:
-        logger.warning(f"mem0 background ingestion failed: {e}")
+        logger.warning(f"mem0 queue posting failed: {e}")

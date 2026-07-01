@@ -282,33 +282,59 @@ async def messages(
     
     # Auto-inject search_memory tool if mem0 enabled
     if MEM0_ENABLED:
-        from kiro.mem0_integration import get_anthropic_tool_def, get_anthropic_add_tool_def, should_ingest, trigger_ingestion, SEARCH_MEMORY_TOOL_NAME
-        if request_data.tools is None:
-            request_data.tools = []
-        has_mem = any(
-            getattr(tool, "name", "") == SEARCH_MEMORY_TOOL_NAME
-            for tool in request_data.tools
-        )
-        if not has_mem:
-            from kiro.models_anthropic import AnthropicTool
-            tool_def = get_anthropic_tool_def()
-            mem_tool = AnthropicTool(
-                name=tool_def["name"],
-                description=tool_def["description"],
-                input_schema=tool_def["input_schema"],
+        from kiro.mem0_integration import get_anthropic_tool_def, get_anthropic_add_tool_def, queue_turn, SEARCH_MEMORY_TOOL_NAME, _is_mem0_extraction_request
+        
+        # Skip tool injection for mem0's own extraction calls (cycle prevention)
+        _raw_msgs = [m.model_dump() for m in request_data.messages] if request_data.messages else []
+        _is_mem0_call = _is_mem0_extraction_request(_raw_msgs)
+        
+        if _is_mem0_call:
+            # Reinforce JSON output since Kiro API doesn't support response_format
+            if request_data.messages and len(request_data.messages) > 0:
+                last_msg = request_data.messages[-1]
+                if hasattr(last_msg, 'content'):
+                    # Handle both string and list content
+                    if isinstance(last_msg.content, str):
+                        last_msg.content += "\n\nIMPORTANT: You MUST respond with valid JSON only. No markdown, no explanation, just the JSON object."
+                    elif isinstance(last_msg.content, list) and len(last_msg.content) > 0:
+                        # Find last text block and modify it
+                        for i in range(len(last_msg.content) - 1, -1, -1):
+                            block = last_msg.content[i]
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                block["text"] += "\n\nIMPORTANT: You MUST respond with valid JSON only. No markdown, no explanation, just the JSON object."
+                                break
+                            elif hasattr(block, "type") and block.type == "text" and hasattr(block, "text"):
+                                # Pydantic model - need to use model_copy
+                                modified_block = block.model_copy(update={"text": block.text + "\n\nIMPORTANT: You MUST respond with valid JSON only. No markdown, no explanation, just the JSON object."})
+                                last_msg.content[i] = modified_block
+                                break
+        elif not _is_mem0_call:
+            if request_data.tools is None:
+                request_data.tools = []
+            has_mem = any(
+                getattr(tool, "name", "") == SEARCH_MEMORY_TOOL_NAME
+                for tool in request_data.tools
             )
-            request_data.tools.append(mem_tool)
-            add_def = get_anthropic_add_tool_def()
-            add_tool = AnthropicTool(
-                name=add_def["name"],
-                description=add_def["description"],
-                input_schema=add_def["input_schema"],
-            )
-            request_data.tools.append(add_tool)
-            logger.debug("Auto-injected search_memory + add_memories tools for mem0 integration")
-        # Trigger async ingestion if threshold met
-        if request_data.messages and should_ingest([m.model_dump() for m in request_data.messages]):
-            trigger_ingestion([m.model_dump() for m in request_data.messages])
+            if not has_mem:
+                from kiro.models_anthropic import AnthropicTool
+                tool_def = get_anthropic_tool_def()
+                mem_tool = AnthropicTool(
+                    name=tool_def["name"],
+                    description=tool_def["description"],
+                    input_schema=tool_def["input_schema"],
+                )
+                request_data.tools.append(mem_tool)
+                add_def = get_anthropic_add_tool_def()
+                add_tool = AnthropicTool(
+                    name=add_def["name"],
+                    description=add_def["description"],
+                    input_schema=add_def["input_schema"],
+                )
+                request_data.tools.append(add_tool)
+                logger.info("Auto-injected search_memory + add_memories tools for mem0 integration (anthropic)")
+            
+            # Queue the latest turn for batch processing (only for non-mem0 calls)
+            queue_turn([m.model_dump() for m in request_data.messages] if request_data.messages else [], user_agent=request.headers.get("user-agent", "kiro-gateway"))
     
     # ==============================================================================
     # WebSearch Support - Path A: Native Anthropic (Early Return)
@@ -441,6 +467,13 @@ async def messages(
             url = f"{auth_manager.api_host}/generateAssistantResponse"
             logger.debug(f"Kiro API URL: {url} (account: {account.id})")
             
+            # Determine if beta header is needed for output_config.effort 
+            from kiro.converters_anthropic import should_add_effort_beta_header
+            extra_headers = None
+            if should_add_effort_beta_header(request_data.model, bool(request_data.output_config)):
+                extra_headers = {"anthropic-beta": "effort-2025-11-24"}
+                logger.debug(f"Adding beta header for Claude Opus 4.5 with output_config: {extra_headers}")
+            
             if request_data.stream:
                 http_client = KiroHttpClient(auth_manager, shared_client=None)
             else:
@@ -461,7 +494,8 @@ async def messages(
                     "POST",
                     url,
                     kiro_payload,
-                    stream=True
+                    stream=True,
+                    extra_headers=extra_headers
                 )
                 
                 if response.status_code == 200:
@@ -476,7 +510,7 @@ async def messages(
                             try:
                                 async def make_retry_request():
                                     return await http_client.request_with_retry(
-                                        "POST", url, kiro_payload, stream=True
+                                        "POST", url, kiro_payload, stream=True, extra_headers=extra_headers
                                     )
                                 
                                 async for chunk in stream_with_first_token_retry_anthropic(
@@ -833,8 +867,12 @@ async def messages(
                     # Create retry request function for retries
                     async def make_retry_request():
                         return await http_client.request_with_retry(
-                            "POST", url, kiro_payload, stream=True
+                            "POST", url, kiro_payload, stream=True, extra_headers=extra_headers
                         )
+                    
+                    # Collect tool calls from stream for memory tool loop
+                    collected_tool_uses = []
+                    _current_tool_use = None
                     
                     # Use retry wrapper with initial response
                     async for chunk in stream_with_first_token_retry_anthropic(
@@ -847,7 +885,116 @@ async def messages(
                         request_tools=tools_for_tokenizer,
                         request_system=system_for_tokenizer,
                     ):
+                        # Track tool_use blocks for memory tool loop
+                        if "content_block_start" in chunk and '"tool_use"' in chunk:
+                            try:
+                                # Parse: event: content_block_start\ndata: {...}
+                                for line in chunk.split("\n"):
+                                    if line.startswith("data: "):
+                                        data = json.loads(line[6:])
+                                        cb = data.get("content_block", {})
+                                        if cb.get("type") == "tool_use":
+                                            _current_tool_use = {"id": cb.get("id", ""), "name": cb.get("name", ""), "input": ""}
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+                        elif "input_json_delta" in chunk and _current_tool_use:
+                            try:
+                                for line in chunk.split("\n"):
+                                    if line.startswith("data: "):
+                                        data = json.loads(line[6:])
+                                        delta = data.get("delta", {})
+                                        if delta.get("type") == "input_json_delta":
+                                            _current_tool_use["input"] += delta.get("partial_json", "")
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+                        elif "content_block_stop" in chunk and _current_tool_use:
+                            collected_tool_uses.append(_current_tool_use)
+                            _current_tool_use = None
+                        
                         yield chunk
+                    
+                    # After first stream: check if we got memory tool calls that need fulfillment
+                    if collected_tool_uses and MEM0_ENABLED:
+                        from kiro.mem0_integration import fulfill_memory_search, fulfill_memory_add, SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME
+                        
+                        # Deduplicate tool uses by ID (Kiro API sends duplicates: one with args, one empty)
+                        # Keep the one with non-empty input
+                        seen_ids = {}
+                        for tu in collected_tool_uses:
+                            tool_id = tu.get("id")
+                            if tool_id and tool_id in seen_ids:
+                                # Already seen - keep the one with non-empty input
+                                if tu.get("input") and not seen_ids[tool_id].get("input"):
+                                    seen_ids[tool_id] = tu
+                            else:
+                                seen_ids[tool_id] = tu
+                        
+                        deduplicated_tool_uses = list(seen_ids.values())
+                        logger.debug(f"Deduplicated {len(collected_tool_uses)} collected tool uses to {len(deduplicated_tool_uses)}")
+                        
+                        memory_results = []
+                        for tu in deduplicated_tool_uses:
+                            if tu["name"] not in (SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME):
+                                continue
+                            try:
+                                args = json.loads(tu["input"]) if tu["input"] else {}
+                            except json.JSONDecodeError:
+                                args = {}
+                            
+                            if tu["name"] == SEARCH_MEMORY_TOOL_NAME:
+                                result = await fulfill_memory_search(args.get("query", ""))
+                            elif tu["name"] == ADD_MEMORIES_TOOL_NAME:
+                                result = await fulfill_memory_add(args.get("text", ""))
+                            else:
+                                continue
+                            
+                            memory_results.append({"tool_use_id": tu["id"], "content": result})
+                        
+                        if memory_results:
+                            logger.info(f"Memory tool loop: fulfilled {len(memory_results)} tool call(s), making follow-up request")
+                            
+                            # Build follow-up: original messages + assistant tool_use + tool results
+                            followup_messages = list(messages_for_tokenizer)
+                            # Add assistant message with tool_use content blocks (use deduplicated list)
+                            followup_messages.append({
+                                "role": "assistant",
+                                "content": [{"type": "tool_use", "id": tu["id"], "name": tu["name"], "input": json.loads(tu["input"]) if tu["input"] else {}} for tu in deduplicated_tool_uses if tu["name"] in (SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME)]
+                            })
+                            # Add single user message with all tool_result content blocks (Bedrock format)
+                            tool_result_blocks = [
+                                {"type": "tool_result", "tool_use_id": mr["tool_use_id"], "content": mr["content"]}
+                                for mr in memory_results
+                            ]
+                            followup_messages.append({
+                                "role": "user",
+                                "content": tool_result_blocks
+                            })
+                            
+                            # Build new Kiro payload using the same converter
+                            from kiro.converters_anthropic import anthropic_to_kiro
+                            from kiro.utils import generate_conversation_id
+                            
+                            followup_request = request_data.model_copy()
+                            from kiro.models_anthropic import AnthropicMessage
+                            followup_request.messages = [AnthropicMessage(**m) for m in followup_messages]
+                            
+                            followup_conv_id = generate_conversation_id(followup_messages)
+                            followup_payload = anthropic_to_kiro(followup_request, followup_conv_id, profile_arn_for_payload)
+                            
+                            # Make follow-up request
+                            followup_response = await http_client.request_with_retry("POST", url, followup_payload, stream=True)
+                            
+                            async for chunk in stream_with_first_token_retry_anthropic(
+                                make_request=lambda: http_client.request_with_retry("POST", url, followup_payload, stream=True),
+                                model=request_data.model,
+                                model_cache=model_cache,
+                                auth_manager=auth_manager,
+                                initial_response=followup_response,
+                                request_messages=followup_messages,
+                                request_tools=tools_for_tokenizer,
+                                request_system=system_for_tokenizer,
+                            ):
+                                yield chunk
                 except GeneratorExit:
                     client_disconnected = True
                     logger.debug("Client disconnected during streaming (GeneratorExit in routes)")

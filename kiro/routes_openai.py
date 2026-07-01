@@ -274,13 +274,19 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
     
     # Auto-inject search_memory tool if mem0 enabled
     if MEM0_ENABLED:
-        from kiro.mem0_integration import get_openai_tool_def, get_openai_add_tool_def, should_ingest, trigger_ingestion, SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME, _is_mem0_extraction_request
+        from kiro.mem0_integration import get_openai_tool_def, get_openai_add_tool_def, queue_turn, SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME, _is_mem0_extraction_request
         
         # Skip tool injection for mem0's own extraction calls (cycle prevention)
         _raw_msgs = [m.model_dump() for m in request_data.messages] if request_data.messages else []
         _is_mem0_call = _is_mem0_extraction_request(_raw_msgs)
         
-        if not _is_mem0_call:
+        if _is_mem0_call:
+            # Reinforce JSON output since Kiro API doesn't support response_format
+            if request_data.messages and len(request_data.messages) > 1:
+                last_msg = request_data.messages[-1]
+                if hasattr(last_msg, 'content') and isinstance(last_msg.content, str):
+                    last_msg.content += "\n\nIMPORTANT: You MUST respond with valid JSON only. No markdown, no explanation, just the JSON object."
+        else:
             if request_data.tools is None:
                 request_data.tools = []
             has_mem = any(
@@ -311,9 +317,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                 )
                 request_data.tools.append(add_tool)
                 logger.debug("Auto-injected search_memory + add_memories tools for mem0 integration")
-        # Trigger async ingestion if threshold met (also skips mem0 extraction calls)
-        if _raw_msgs and should_ingest(_raw_msgs):
-            trigger_ingestion(_raw_msgs)
+            
+            # Queue the latest turn for batch processing (only for non-mem0 calls)
+            queue_turn(_raw_msgs, user_agent=request.headers.get("user-agent", "kiro-gateway"))
     
     # ==============================================================================
     # Account System: Account System Failover or Legacy Mode
@@ -720,6 +726,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             "POST", url, kiro_payload, stream=True
                         )
                     
+                    # Collect tool calls from stream for memory tool loop
+                    collected_tool_calls = []
+                    
                     # Use retry wrapper with initial response
                     async for chunk in stream_with_first_token_retry(
                         make_request=make_retry_request,
@@ -731,7 +740,91 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         request_messages=messages_for_tokenizer,
                         request_tools=tools_for_tokenizer
                     ):
+                        # Track tool calls in the stream for potential memory tool loop
+                        if chunk.startswith("data: ") and '"tool_calls"' in chunk:
+                            try:
+                                chunk_data = json.loads(chunk[6:])
+                                for choice in chunk_data.get("choices", []):
+                                    delta = choice.get("delta", {})
+                                    if delta.get("tool_calls"):
+                                        for tc in delta["tool_calls"]:
+                                            idx = tc.get("index", 0)
+                                            while len(collected_tool_calls) <= idx:
+                                                collected_tool_calls.append({"id": "", "function": {"name": "", "arguments": ""}})
+                                            if tc.get("id"):
+                                                collected_tool_calls[idx]["id"] = tc["id"]
+                                            if tc.get("function", {}).get("name"):
+                                                collected_tool_calls[idx]["function"]["name"] = tc["function"]["name"]
+                                            if tc.get("function", {}).get("arguments"):
+                                                collected_tool_calls[idx]["function"]["arguments"] += tc["function"]["arguments"]
+                            except (json.JSONDecodeError, KeyError):
+                                pass
                         yield chunk
+                    
+                    # After first stream: check if we got memory tool calls that need fulfillment
+                    if collected_tool_calls and MEM0_ENABLED:
+                        from kiro.mem0_integration import fulfill_memory_search, fulfill_memory_add, SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME
+                        
+                        memory_tool_results = []
+                        for tc in collected_tool_calls:
+                            fn_name = tc["function"]["name"]
+                            if fn_name not in (SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME):
+                                continue
+                            try:
+                                args = json.loads(tc["function"]["arguments"]) if tc["function"]["arguments"] else {}
+                            except json.JSONDecodeError:
+                                args = {}
+                            
+                            if fn_name == SEARCH_MEMORY_TOOL_NAME:
+                                result = await fulfill_memory_search(args.get("query", ""))
+                            elif fn_name == ADD_MEMORIES_TOOL_NAME:
+                                result = await fulfill_memory_add(args.get("text", ""))
+                            else:
+                                continue
+                            
+                            memory_tool_results.append({
+                                "tool_call_id": tc["id"],
+                                "role": "tool",
+                                "content": result
+                            })
+                        
+                        if memory_tool_results:
+                            logger.info(f"Memory tool loop: fulfilled {len(memory_tool_results)} tool call(s), making follow-up request")
+                            
+                            # Build follow-up messages: original + assistant tool_call + tool results
+                            followup_messages = list(messages_for_tokenizer)
+                            followup_messages.append({
+                                "role": "assistant",
+                                "tool_calls": [{"id": tc["id"], "type": "function", "function": tc["function"]} for tc in collected_tool_calls if tc["function"]["name"] in (SEARCH_MEMORY_TOOL_NAME, ADD_MEMORIES_TOOL_NAME)]
+                            })
+                            followup_messages.extend(memory_tool_results)
+                            
+                            # Build new Kiro payload for follow-up
+                            from kiro.converters_openai import build_kiro_payload as build_openai_kiro_payload
+                            from kiro.utils import generate_conversation_id
+                            
+                            # Create a new request_data-like object with updated messages
+                            followup_request = request_data.model_copy()
+                            from kiro.models_openai import ChatMessage
+                            followup_request.messages = [ChatMessage(**m) for m in followup_messages]
+                            
+                            followup_conv_id = generate_conversation_id(followup_messages)
+                            followup_payload = build_openai_kiro_payload(followup_request, followup_conv_id, profile_arn_for_payload)
+                            
+                            # Make follow-up request
+                            followup_response = await http_client.request_with_retry("POST", url, followup_payload, stream=True)
+                            
+                            async for chunk in stream_with_first_token_retry(
+                                make_request=lambda: http_client.request_with_retry("POST", url, followup_payload, stream=True),
+                                client=http_client.client,
+                                model=request_data.model,
+                                model_cache=model_cache,
+                                auth_manager=auth_manager,
+                                initial_response=followup_response,
+                                request_messages=followup_messages,
+                                request_tools=tools_for_tokenizer
+                            ):
+                                yield chunk
                 except GeneratorExit:
                     # Client disconnected - this is normal
                     client_disconnected = True
